@@ -1,1 +1,180 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Side A</title>
+<style>
+ body{font-family:monospace;background:#1b1714;color:#f3e9d2;max-width:600px;margin:auto;padding:16px}
+ button{font:inherit;padding:10px 14px;margin:4px;cursor:pointer}
+ #list button{display:block;width:100%;text-align:left}
+ img{width:64px;vertical-align:middle;margin-right:10px}
+</style>
+<h1>📼 Side A</h1>
+<p id="stats"></p>
+<button id="login">Connect Spotify</button>
+<button id="reroll" hidden>Reroll albums</button>
+<div id="list"></div>
+<div id="deck" hidden>
+  <h2 id="album"></h2><p id="track"></p>
+  <button id="pause">Play / Pause</button>
+  <button id="skip">Fast-forward ⏩</button>
+  <button id="eject">Eject</button>
+</div>
+<script>
+const CLIENT_ID = "4f3b5e550aac4d08b8b84879eca5fc09";
+const REDIRECT = location.origin + location.pathname;
+const SCOPES = "streaming user-read-email user-read-private user-modify-playback-state user-library-read user-top-read";
+const $ = id => document.getElementById(id);
+const save = JSON.parse(localStorage.sideA || '{"done":0}');
+let player, device, current, listened, last, winding = false, timer;
 
+function stats(){
+  const n = save.done;
+  $("stats").textContent = `Albums finished: ${n}. ` +
+    (n < 1 ? "Finish 1 to unlock reroll." : n < 3 ? "Finish 3 to unlock cover art." : "All unlocked!");
+  $("reroll").hidden = n < 1 || !localStorage.token || !!current;
+}
+
+async function login(){
+  const v = crypto.randomUUID() + crypto.randomUUID();
+  localStorage.verifier = v;
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(v));
+  const challenge = btoa(String.fromCharCode(...new Uint8Array(hash)))
+    .replace(/\+/g,"-").replace(/\//g,"_").replace(/=/g,"");
+  location = "https://accounts.spotify.com/authorize?" + new URLSearchParams({
+    client_id: CLIENT_ID, response_type: "code", redirect_uri: REDIRECT,
+    scope: SCOPES, code_challenge_method: "S256", code_challenge: challenge });
+}
+
+async function getToken(params){
+  const r = await fetch("https://accounts.spotify.com/api/token", {
+    method: "POST", body: new URLSearchParams({client_id: CLIENT_ID, ...params}) });
+  const d = await r.json();
+  if (!r.ok) { localStorage.removeItem("token"); $("login").hidden = false; throw Error(d.error); }
+  localStorage.token = d.access_token;
+  if (d.refresh_token) localStorage.refresh = d.refresh_token;
+  localStorage.expires = Date.now() + (d.expires_in - 60) * 1000;
+}
+
+async function token(){
+  if (Date.now() > +localStorage.expires)
+    await getToken({grant_type: "refresh_token", refresh_token: localStorage.refresh});
+  return localStorage.token;
+}
+
+async function api(path, method="GET", body){
+  const r = await fetch("https://api.spotify.com/v1" + path, {
+    method, body: body && JSON.stringify(body),
+    headers: {Authorization: "Bearer " + await token()} });
+  if (!r.ok) throw Error(`Spotify error ${r.status}`);
+  const text = await r.text();
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+async function randomPage(path){
+  const {total} = await api(path + "?limit=1");
+  const offset = Math.floor(Math.random() * Math.max(1, total - 49));
+  return (await api(`${path}?limit=50&offset=${offset}`)).items;
+}
+
+async function pick(){
+  $("list").textContent = "Digging through your crates...";
+  const [saved, liked, top] = await Promise.all([
+    randomPage("/me/albums"), randomPage("/me/tracks"),
+    api("/me/top/tracks?limit=50")]);
+  const all = [...saved.map(x => x.album),
+    ...liked.map(x => x.track.album), ...top.items.map(x => x.album)];
+  const unique = [...new Map(all.filter(a => a.total_tracks >= 5).map(a => [a.id, a])).values()];
+  const eight = unique.sort(() => Math.random() - .5).slice(0, 8);
+  $("list").textContent = eight.length ? "" : "No albums found. Save a few in Spotify.";
+  for (const a of eight) {
+    const b = document.createElement("button");
+    if (save.done >= 3) {
+      const img = document.createElement("img");
+      img.src = a.images[0]?.url; b.append(img);
+    }
+    b.append(`${a.name} by ${a.artists[0].name}`);
+    b.onclick = () => play(a);
+    $("list").append(b);
+  }
+}
+
+async function play(a){
+  if (!device) return alert("Player still loading, try again in a sec.");
+  player.activateElement();
+  const full = await api("/albums/" + a.id);
+  current = {uri: full.uri, ms: full.tracks.items.reduce((s,t) => s + t.duration_ms, 0)};
+  listened = 0; last = null;
+  await api("/me/player/play?device_id=" + device, "PUT", {context_uri: full.uri});
+  await api("/me/player/shuffle?state=false&device_id=" + device, "PUT");
+  await api("/me/player/repeat?state=off&device_id=" + device, "PUT");
+  $("album").textContent = full.name;
+  $("list").hidden = true; $("deck").hidden = false;
+  stats();
+}
+
+function eject(){
+  clearTimeout(timer); winding = false; current = null;
+  player.pause();
+  $("skip").disabled = $("pause").disabled = false;
+  $("deck").hidden = true; $("list").hidden = false;
+  stats();
+}
+
+setInterval(async () => {
+  if (!current) return;
+  const s = await player.getCurrentState();
+  if (!current || !s || s.context.uri !== current.uri) return;
+  const t = s.track_window.current_track, now = Date.now();
+  if (!winding) $("track").textContent =
+    `${t.name} (${Math.floor(listened / current.ms * 100)}% of album heard)`;
+  if (last && !s.paused) {
+    const gained = t.id === last.id ? s.position - last.pos : s.position;
+    if (gained > 0 && gained <= now - last.time + 1500) listened += gained;
+  }
+  last = {id: t.id, pos: s.position, time: now};
+  if (listened >= current.ms * .95) {
+    current = null; save.done++;
+    localStorage.sideA = JSON.stringify(save);
+    $("track").textContent = "🏆 Album complete! Eject to pick another.";
+    stats();
+  }
+}, 1000);
+
+$("skip").onclick = async () => {
+  winding = true;
+  $("skip").disabled = $("pause").disabled = true;
+  await player.pause();
+  $("track").textContent = "⏩ Winding tape... 10 seconds";
+  timer = setTimeout(async () => {
+    await player.nextTrack(); await player.resume();
+    winding = false;
+    $("skip").disabled = $("pause").disabled = false;
+  }, 10000);
+};
+$("pause").onclick = () => player.togglePlay();
+$("eject").onclick = eject;
+$("login").onclick = login;
+$("reroll").onclick = pick;
+
+(async () => {
+  const code = new URLSearchParams(location.search).get("code");
+  if (code) {
+    await getToken({grant_type: "authorization_code", code,
+      redirect_uri: REDIRECT, code_verifier: localStorage.verifier});
+    history.replaceState({}, "", REDIRECT);
+  }
+  stats();
+  if (!localStorage.token) return;
+  $("login").hidden = true;
+  window.onSpotifyWebPlaybackSDKReady = () => {
+    player = new Spotify.Player({name: "Side A",
+      getOAuthToken: async cb => cb(await token())});
+    player.addListener("ready", e => device = e.device_id);
+    player.connect();
+  };
+  const sdk = document.createElement("script");
+  sdk.src = "https://sdk.scdn.co/spotify-player.js";
+  document.body.append(sdk);
+  await pick();
+})().catch(e => $("list").textContent = e.message);
+</script>
