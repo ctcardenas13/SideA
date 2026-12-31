@@ -16,10 +16,12 @@
  .spin{animation:spin 2s linear infinite}
  @keyframes spin{to{transform:rotate(360deg)}}
  #logo{width:90px;border-radius:0}
+ #test{border:2px dashed #e8803a;padding:8px;margin:8px 0}
 </style>
 <h1>📼 Side A</h1>
 <img id="logo" src="spotify-logo.png" alt="Spotify">
 <p id="stats"></p>
+<div id="test" hidden></div>
 <button id="login" hidden>Connect Spotify</button>
 <div id="nav" hidden></div>
 <p id="msg"></p>
@@ -31,6 +33,12 @@ const CLIENT_ID = "4f3b5e550aac4d08b8b84879eca5fc09";
 const REDIRECT = location.origin + location.pathname;
 const SCOPES = "streaming user-read-email user-read-private user-modify-playback-state user-library-read user-top-read";
 const TOP4_AT = 5, SET = "2027-01-04";
+
+// Test mode: add ?test to the address. Uses separate saved data.
+const query = new URLSearchParams(location.search);
+if (query.has("test")) sessionStorage.test = "1";
+const TEST = sessionStorage.test === "1";
+const KEY = TEST ? "sideATest" : "sideA";
 
 // CURATORS: check hints. Fill in pitch, by, critic, link, tracks, notes
 const blank = {pitch:"", by:"", critic:"", link:"", tracks:"", notes:""};
@@ -48,12 +56,12 @@ const WEEKLY = [
 const $ = id => document.getElementById(id);
 const read = (k, d) => JSON.parse(localStorage.getItem(k) || JSON.stringify(d));
 const write = (k, v) => localStorage.setItem(k, JSON.stringify(v));
-const save = {done:0, weeks:[], shelf:[], top4:[], hidden:[], crates:{}, unwrapped:{},
-  mystery:true, rerollDay:"", now:null, ...read("sideA", {})};
-const store = () => write("sideA", save);
-let lib = read("sideALib2", null), player, device, cur = save.now;
-let live = false, winding = false, paused = true, last, timer;
-let tab = "W", screen = "list", eras = [], genres = [], held = [], turn = 0;
+const save = {done:0, weeks:[], shelf:[], top4:[], hidden:[], crate:null, unwrapped:{},
+  mystery:true, rerollDay:"", now:null, ...read(KEY, {})};
+const store = () => write(KEY, save);
+let lib = read("sideALib3", null), player, device, cur = save.now;
+let live = false, winding = false, paused = true, busy = false, last, timer;
+let tab = "W", screen = "list", eras = [], held = [], turn = 0;
 
 $("logo").onerror = () => $("logo").replaceWith("Content from Spotify");
 function el(tag, text, parent){
@@ -71,6 +79,19 @@ const say = t => $("msg").textContent = t;
 const shuffle = a => [...a].sort(() => Math.random() - .5);
 const today = () => new Date().toLocaleDateString("en-CA");
 
+// ---------- editions ----------
+const clean = s => s.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().trim();
+const LABEL = "(deluxe|remaster|expanded|anniversary|edition|reissue|bonus)";
+const base = s => clean(s)
+  .replace(new RegExp("\\s*[\\(\\[][^\\)\\]]*" + LABEL + "[^\\)\\]]*[\\)\\]]", "g"), "")
+  .replace(new RegExp("\\s+[-:]\\s+[^-:]*" + LABEL + ".*$"), "")
+  .replace(/\s+deluxe$/, "").trim();
+const isExtra = s => base(s) !== clean(s);
+const keyOf = a => clean(a.artist) + "|" + base(a.title);
+const isSoundtrack = n => /soundtrack|motion picture/i.test(n);
+const isCompilation = a => !isSoundtrack(a.name) && (a.album_type === "compilation" ||
+  /greatest hits|best of|the very best|essential|anthology|the collection|the singles|number ones/i.test(a.name));
+
 // ---------- streak ----------
 function monday(back = 0){
   const d = new Date();
@@ -80,7 +101,7 @@ function monday(back = 0){
 function stats(){
   let i = save.weeks.includes(monday()) ? 0 : 1, n = 0;
   while (save.weeks.includes(monday(i++))) n++;
-  $("stats").textContent = `🔥 ${n}-week streak · ${save.shelf.length} albums on your shelf`;
+  $("stats").textContent = `${TEST ? "TEST MODE · " : ""}🔥 ${n}-week streak · ${save.shelf.length} albums on your shelf`;
 }
 
 // ---------- Spotify ----------
@@ -125,11 +146,11 @@ async function api(path, method = "GET", body){
   const t = await r.text();
   try { return JSON.parse(t); } catch { return null; }
 }
+const searchAlbums = async (title, artist) => (await api("/search?type=album&limit=10&q=" +
+  encodeURIComponent(`${title} ${artist}`))).albums.items
+  .filter(x => clean(x.artists[0].name) === clean(artist));
 
 // ---------- library ----------
-const isSoundtrack = a => /soundtrack|motion picture/i.test(a.name);
-const isCompilation = a => !isSoundtrack(a) && (a.album_type === "compilation" ||
-  /greatest hits|best of|the very best|essential|anthology|the collection|the singles|number ones/i.test(a.name));
 function bucket(list){
   const g = list.join(" ");
   const rules = [["Latin",/latin|reggaeton|salsa|bachata|corrido/],["Hip-hop",/hip hop|rap|trap|drill/],
@@ -137,7 +158,7 @@ function bucket(list){
     ["Pop-punk / Emo",/pop punk|emo/],["Indie / Alt",/indie|alternative/],
     ["Rock",/rock|metal|punk|grunge/],["Pop",/pop/],
     ["Electronic",/house|techno|electro|edm|dubstep|dance/],["Jazz",/jazz/]];
-  return rules.find(r => r[1].test(g))?.[0] || "Other";
+  return rules.find(r => r[1].test(g))?.[0] || "";
 }
 async function allItems(path, label){
   let out = [], offset = 0, d;
@@ -148,31 +169,63 @@ async function allItems(path, label){
   } while (offset < d.total);
   return out;
 }
+async function genreMap(ids){
+  const map = {};
+  let note = "Genre lookup worked.";
+  try {
+    for (let i = 0; i < ids.length; i += 50) {
+      const d = await api("/artists?ids=" + ids.slice(i, i + 50).join(","));
+      d.artists.forEach(x => x && (map[x.id] = bucket(x.genres || [])));
+    }
+  } catch (e) {
+    note = "Group lookup failed: " + e.message;
+    try {
+      for (const [i,id] of ids.slice(0,150).entries()) {
+        say(`Sorting genres: ${i + 1}`);
+        map[id] = bucket((await api("/artists/" + id)).genres || []);
+      }
+    } catch (err) { note += ". Single lookup failed: " + err.message; }
+  }
+  if (!Object.values(map).some(Boolean)) note += " No genres came back.";
+  localStorage.genreNote = note;
+  return map;
+}
 async function scan(){
-  const found = {};
+  const found = {}, groups = {};
   const add = (a, date, saved) => {
     if (isCompilation(a)) return;
     const x = found[a.id] ||= {id:a.id, title:a.name, artist:a.artists[0].name,
       aid:a.artists[0].id, year:+a.release_date.slice(0,4), img:a.images[0]?.url,
-      total:a.total_tracks, added:date, liked:0, saved:false,
-      genre:isSoundtrack(a) ? "Soundtrack" : ""};
+      total:a.total_tracks, added:date, liked:0, saved:false};
     if (date < x.added) x.added = date;
     saved ? x.saved = true : x.liked++;
   };
   (await allItems("/me/albums", "saved albums")).forEach(i => add(i.album, i.added_at, true));
   (await allItems("/me/tracks", "liked songs")).forEach(i => add(i.track.album, i.added_at, false));
-  const list = Object.values(found).filter(a => a.total >= 5 && (a.saved || a.liked >= 3));
-  const ids = [...new Set(list.map(a => a.aid))], map = {};
-  try {
-    for (let i = 0; i < ids.length; i += 50) {
-      say("Sorting genres...");
-      const d = await api("/artists?ids=" + ids.slice(i, i + 50).join(","));
-      d.artists.forEach(x => x && (map[x.id] = bucket(x.genres || [])));
-    }
-  } catch (e) { console.warn("Genres unavailable", e); }
-  list.forEach(a => a.genre ||= map[a.aid] || "Other");
-  lib = list; save.crates = {}; held = [];
-  write("sideALib2", lib); store(); say("");
+  // merge deluxe and standard copies into one album
+  Object.values(found).forEach(a => {
+    const g = groups[keyOf(a)];
+    if (!g) return groups[keyOf(a)] = a;
+    const keep = isExtra(g.title) && !isExtra(a.title) ? a : g;
+    groups[keyOf(a)] = {...keep, saved:a.saved || g.saved, liked:a.liked + g.liked,
+      year:Math.min(a.year, g.year), added:a.added < g.added ? a.added : g.added};
+  });
+  const list = Object.values(groups).filter(a => a.total >= 5 && (a.saved || a.liked >= 3));
+  // swap deluxe copies for the standard edition
+  for (const a of list.filter(a => isExtra(a.title))) {
+    say("Finding original editions...");
+    try {
+      const m = (await searchAlbums(base(a.title), a.artist)).filter(x =>
+        base(x.name) === base(a.title) && x.total_tracks >= 5 && !isCompilation(x));
+      a.year = Math.min(a.year, ...m.map(x => +x.release_date.slice(0,4)));
+      const std = m.filter(x => !isExtra(x.name))
+        .sort((x,y) => x.release_date.localeCompare(y.release_date))[0];
+      if (std) Object.assign(a, {id:std.id, title:std.name, img:std.images[0]?.url});
+    } catch (e) { console.warn(e); }
+  }
+  const map = await genreMap([...new Set(list.map(a => a.aid))]);
+  list.forEach(a => a.genre = isSoundtrack(a.title) ? "Soundtrack" : map[a.aid] || "");
+  lib = list; write("sideALib3", lib); say("");
 }
 
 // ---------- picking ----------
@@ -183,13 +236,14 @@ function era(y){
 }
 function ranked(list){
   const c = {};
-  list.forEach(a => c[a.genre] = (c[a.genre] || 0) + 1);
+  list.forEach(a => a.genre && (c[a.genre] = (c[a.genre] || 0) + 1));
   return Object.entries(c).sort((a,b) => b[1] - a[1]);
 }
-function choose(keep, avoid){
+function choose(keep, avoid, picked){
   const skip = [...save.hidden, ...avoid, ...keep.map(a => a.id)];
-  const pool = lib.filter(a => !skip.includes(a.id) &&
-    (!eras.length || eras.includes(era(a.year))) && (!genres.length || genres.includes(a.genre)));
+  const used = keep.map(keyOf);
+  const pool = lib.filter(a => !skip.includes(a.id) && !used.includes(keyOf(a)) &&
+    (!picked.length || picked.includes(era(a.year))));
   const out = [...keep];
   const take = (list, n) => shuffle(list.filter(a => !out.includes(a)))
     .slice(0, Math.max(0, Math.min(n, 8 - out.length))).forEach(a => out.push(a));
@@ -202,46 +256,52 @@ function choose(keep, avoid){
   take(pool, 8);
   return out;
 }
-async function fill(have, avoid){
+async function fill(have, avoid, picked){
   const y = new Date().getFullYear();
   const years = {"Classic":[1950,1989], "Old school":[1990,2010],
     "Modern":[2011,y-5], "Fresh":[y-4,y]};
   const terms = {"Latin":"latin", "Hip-hop":"hip hop", "R&B / Soul":"soul",
     "Country / Folk":"country", "Pop-punk / Emo":"emo", "Indie / Alt":"indie",
-    "Rock":"rock", "Pop":"pop", "Electronic":"electronic", "Jazz":"jazz", "Soundtrack":"soundtrack"};
-  const wanted = eras.length ? eras : Object.keys(years);
-  let tops = genres.length ? genres : ranked(lib).map(x => x[0]).filter(g => terms[g]).slice(0,3);
-  if (!tops.length) tops = Object.keys(terms);
-  const out = [...have];
-  const owned = new Set(lib.map(a => (a.artist + a.title).toLowerCase()));
+    "Rock":"rock", "Pop":"pop", "Electronic":"electronic", "Jazz":"jazz"};
+  const wanted = picked.length ? picked : Object.keys(years);
+  const tops = ranked(lib).map(x => x[0]).filter(g => terms[g]).slice(0,3);
+  const out = [...have], owned = new Set(lib.map(keyOf));
   const add = (al, genre) => {
-    const artist = al.artists[0].name, year = +al.release_date.slice(0,4);
-    if (out.length >= 8 || al.album_type === "single" || isCompilation(al) || al.total_tracks < 5 ||
-        !wanted.includes(era(year)) || avoid.includes(al.id) || save.hidden.includes(al.id) ||
-        out.some(a => a.artist === artist) || owned.has((artist + al.name).toLowerCase())) return false;
-    out.push({id:al.id, title:al.name, artist, year, genre, img:al.images[0]?.url, similar:true});
+    const a = {id:al.id, title:al.name, artist:al.artists[0].name, genre,
+      year:+al.release_date.slice(0,4), img:al.images[0]?.url, similar:true};
+    if (out.length >= 8 || al.album_type === "single" || isCompilation(al) || isExtra(al.name) ||
+        al.total_tracks < 5 || !wanted.includes(era(a.year)) || avoid.includes(a.id) ||
+        save.hidden.includes(a.id) || owned.has(keyOf(a)) ||
+        out.some(x => x.artist === a.artist)) return false;
+    out.push(a);
     return true;
   };
-  for (const a of shuffle(lib.filter(a => tops.includes(a.genre) && a.genre !== "Soundtrack")).slice(0,10)) {
-    if (out.length >= have.length + Math.ceil((8 - have.length) / 2)) break;
+  const fans = shuffle(lib.filter(a => !tops.length || tops.includes(a.genre))).slice(0,20);
+  const goal = tops.length ? have.length + Math.ceil((8 - have.length) / 2) : 8;
+  for (const a of fans) {
+    if (out.length >= goal) break;
     try {
       const d = await api(`/artists/${a.aid}/albums?include_groups=album&limit=10`);
       shuffle(d.items).some(al => add(al, a.genre));
     } catch (e) { console.warn(e); }
   }
-  const combos = shuffle(tops.flatMap(g => wanted.map(e => [g,e])));
+  const combos = shuffle((tops.length ? tops : [""]).flatMap(g => wanted.map(e => [g,e])));
   for (let i = 0; i < 24 && out.length < 8; i++) {
     const [g,e] = combos[i % combos.length];
-    const q = terms[g] === "soundtrack" ? "soundtrack" : `genre:"${terms[g]}"`;
+    const q = (g ? `genre:"${terms[g]}" ` : "") + `year:${years[e][0]}-${years[e][1]}`;
     const offset = i < 12 ? Math.floor(Math.random() * 40) : 0;
     try {
-      const d = await api(`/search?type=track&limit=10&offset=${offset}&q=` +
-        encodeURIComponent(`${q} year:${years[e][0]}-${years[e][1]}`));
+      const d = await api(`/search?type=track&limit=10&offset=${offset}&q=` + encodeURIComponent(q));
       let n = 0;
       shuffle(d.tracks.items).forEach(t => { if (n < 2 && add(t.album, g)) n++; });
     } catch (err) { console.warn(err); }
   }
   return out;
+}
+async function build(keep, avoid, picked){
+  say("Digging...");
+  const items = await fill(choose(keep, avoid, picked), avoid, picked);
+  say(""); return items;
 }
 
 // ---------- screens ----------
@@ -250,24 +310,27 @@ function render(){
   $("view").textContent = ""; $("nav").textContent = "";
   [["W","Weekly 8"],["C","My Crates"],["S","Shelf"]].forEach(([k,n]) =>
     btn(n, $("nav"), () => { tab = k; screen = "list"; say(""); render(); }, tab === k));
-  stats(); bar();
+  stats(); bar(); testPanel();
   const job = screen === "deck" ? deck : screen === "flip" ? flipScreen :
     screen === "end" ? endScreen : {W:weekly, C:crates, S:shelf}[tab];
   Promise.resolve(job()).catch(e => say(e.message));
 }
 function go(s){ screen = s; render(); scrollTo(0,0); }
 function bar(){
-  $("bar").hidden = !cur || screen !== "list";
+  $("bar").hidden = !cur || cur.done || screen !== "list";
   if (cur) $("bar").textContent = `${live && !paused ? "▶" : "⏸"} ${cur.title} · ${percent()}%`;
 }
 function card(a, parent, open){
   const b = btn("", parent, open); b.className = "card";
   if (a.img) el("img", "", b).src = a.img;
   el("div", a.title, b).style.fontWeight = "bold";
-  el("div", `${a.artist} · ${a.genre}${a.score >= 80 ? " · " + a.score : ""}`, b);
+  el("div", a.artist, b);
+  if (a.year) el("div", `${a.year} · ${a.genre || era(a.year)}`, b);
+  if (a.score >= 80) el("div", "Metacritic " + a.score, b);
   if (a.similar) el("div", "✨ Similar pick", b);
 }
 function spotifyLink(id, parent){
+  if (id.startsWith("sample")) return;
   Object.assign(el("a", "Open in Spotify", parent),
     {href:"https://open.spotify.com/album/" + id, target:"_blank"});
 }
@@ -277,7 +340,7 @@ function detail(a, isWeekly){
   btn("← Back", v, render);
   if (a.img) el("img", "", v).src = a.img;
   el("h2", a.title, v);
-  el("p", `${a.artist} · ${a.year} · ${a.genre}`, v);
+  el("p", `${a.artist} · ${a.year} · ${a.genre || era(a.year)}`, v);
   if (isWeekly) {
     el("p", `🎂 ${2027 - a.year} years`, v);
     if (a.score >= 80) el("p", `Metacritic ${a.score}`, v);
@@ -288,8 +351,16 @@ function detail(a, isWeekly){
   }
   el("p", "", v);
   btn("Press Play ▶", v, () => play(a, isWeekly));
-  if (!isWeekly) btn("Not an album: hide it", v, () => {
-    save.hidden.push(a.id); save.crates = {}; store(); render();
+  if (!isWeekly) btn("Not an album: swap it", v, async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      save.hidden.push(a.id);
+      const c = save.crate;
+      c.items = await build(c.items.filter(x => x.id !== a.id), [a.id], c.eras);
+      store(); render();
+    } catch (e) { say(e.message); }
+    busy = false;
   });
   el("p", "", v); spotifyLink(a.id, v);
   scrollTo(0,0);
@@ -297,18 +368,16 @@ function detail(a, isWeekly){
 async function weekly(){
   const mine = turn, v = $("view");
   const cache = read("sideAWeekly", {});
-  const clean = s => s.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();
   for (const a of WEEKLY) {
-    const key = a.artist + "|" + a.title;
-    if (!cache[key]) {
+    const k = a.artist + "|" + a.title;
+    if (!cache[k]) {
       say("Loading the Weekly 8...");
-      const d = await api("/search?type=album&limit=10&q=" + encodeURIComponent(`${a.title} ${a.artist}`));
-      const list = d.albums.items.filter(x => clean(x.artists[0].name) === clean(a.artist));
+      const list = await searchAlbums(a.title, a.artist);
       const hit = list.find(x => clean(x.name) === clean(a.title)) ||
-        list.find(x => clean(x.name).startsWith(clean(a.title)));
-      if (hit) { cache[key] = {id:hit.id, img:hit.images[0]?.url}; write("sideAWeekly", cache); }
+        list.find(x => base(x.name) === base(a.title));
+      if (hit) { cache[k] = {id:hit.id, img:hit.images[0]?.url}; write("sideAWeekly", cache); }
     }
-    Object.assign(a, cache[key]);
+    Object.assign(a, cache[k]);
   }
   if (mine !== turn) return;
   say("");
@@ -330,45 +399,55 @@ async function weekly(){
 async function crates(){
   if (!lib) await scan();
   if (tab !== "C" || screen !== "list") return;
-  const mine = ++turn, v = $("view");
-  v.textContent = "";
-  const row = (names, chosen, count) => {
-    const r = el("div", "", v);
-    names.forEach(n => btn(`${n} (${count(n)})`, r, () => {
-      chosen.includes(n) ? chosen.splice(chosen.indexOf(n),1) : chosen.push(n);
-      held = []; render();
-    }, chosen.includes(n)));
-  };
-  el("p", "Era (pick any, or none for all)", v);
-  row(["Classic","Old school","Modern","Fresh"], eras, n => lib.filter(a => era(a.year) === n).length);
-  el("p", "Genre", v);
-  const g = ranked(lib).filter(x => x[0] !== "Other").slice(0,6);
-  row(g.map(x => x[0]), genres, n => g.find(x => x[0] === n)[1]);
-  const key = [...eras].sort() + "/" + [...genres].sort();
-  const build = async (keep, avoid) => {
-    say("Filling your crate...");
-    const items = await fill(choose(keep, avoid), avoid);
-    say(""); return items;
-  };
-  let items = save.crates[key];
-  if (!items) {
-    items = await build([], []);
-    save.crates[key] = items; store();
-    if (mine !== turn) return;
+  const v = $("view"); v.textContent = "";
+  const refresh = () => btn("Refresh library", v, async () => {
+    if (busy) return;
+    busy = true;
+    try { await scan(); say("Library updated for future crates."); }
+    catch (e) { say(e.message); }
+    busy = false;
+  });
+  if (save.crate?.date !== today()) {
+    el("p", "Pick your eras, or none for all. You get one crate a day.", v);
+    ["Classic","Old school","Modern","Fresh"].forEach(n => {
+      const count = lib.filter(a => era(a.year) === n).length;
+      btn(`${n} (${count})`, v, () => {
+        eras.includes(n) ? eras.splice(eras.indexOf(n),1) : eras.push(n);
+        render();
+      }, eras.includes(n));
+    });
+    el("p", "", v);
+    btn("Dig the Crates", v, async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        const picked = [...eras], items = await build([], [], picked);
+        save.crate = {date:today(), eras:picked, items};
+        held = []; store(); render();
+      } catch (e) { say(e.message); }
+      busy = false;
+    });
+    refresh();
+    return;
   }
-  const used = save.rerollDay === today();
-  el("p", used ? "Redraw used for today." : "Hold up to 7, then redraw the rest (once a day).", v);
+  const c = save.crate, used = save.rerollDay === today();
+  el("p", "Today's crate: " + (c.eras.join(", ") || "all eras"), v);
+  el("p", used ? "Redraw used for today." : "Hold up to 7, then redraw the rest.", v);
   const redraw = btn("Redraw", v, async () => {
-    redraw.disabled = true;
-    const keep = items.filter(a => held.includes(a.id));
-    const avoid = items.filter(a => !held.includes(a.id)).map(a => a.id);
-    save.crates[key] = await build(keep, avoid);
-    save.rerollDay = today(); held = []; store(); render();
+    if (busy) return;
+    busy = true; redraw.disabled = true;
+    try {
+      const keep = c.items.filter(a => held.includes(a.id));
+      const avoid = c.items.filter(a => !held.includes(a.id)).map(a => a.id);
+      c.items = await build(keep, avoid, c.eras);
+      save.rerollDay = today(); held = []; store(); render();
+    } catch (e) { say(e.message); redraw.disabled = false; }
+    busy = false;
   });
   redraw.disabled = used;
-  btn("Refresh library", v, async () => { await scan(); render(); });
+  refresh();
   const grid = el("div", "", v); grid.className = "grid";
-  items.forEach(a => {
+  c.items.forEach(a => {
     const box = el("div", "", grid);
     card(a, box, () => detail(a, false));
     if (used) return;
@@ -413,9 +492,45 @@ function shelf(){
     try {
       const data = JSON.parse(await f.files[0].text());
       if (!Array.isArray(data.shelf)) throw Error();
-      write("sideA", data); location.reload();
+      write(KEY, data); location.reload();
     } catch { say("That isn't a Side A backup."); }
   };
+}
+
+// ---------- test mode ----------
+function testPanel(){
+  const p = $("test"); p.hidden = !TEST; p.textContent = "";
+  if (!TEST) return;
+  el("div", "Test tools. " + (localStorage.genreNote || "No library scan yet."), p);
+  const number = (label, fn) => {
+    const i = el("input", "", p);
+    i.type = "number"; i.min = 0; i.max = 100; i.placeholder = label;
+    btn("Set " + label, p, () => {
+      fn(Math.max(0, Math.min(100, +i.value || 0))); store(); render();
+    });
+  };
+  number("albums", n => {
+    save.shelf = Array.from({length:n}, (_,i) => ({id:"sample" + i,
+      title:"Sample album " + (i + 1), artist:"Test", date:today()}));
+    save.done = n; save.top4 = [];
+  });
+  number("streak weeks", n => save.weeks = Array.from({length:n}, (_,i) => monday(i)));
+  btn("Finish this album", p, () =>
+    cur && !cur.done ? complete() : say("Play an album first."));
+  btn("Jump to Side B", p, () => {
+    if (!cur || cur.done) return say("Play an album first.");
+    flip(cur.flipAt);
+  });
+  btn("Reset today's crate", p, () => {
+    save.crate = null; save.rerollDay = ""; held = []; store(); render();
+  });
+  btn("Show secret badge", p, () => {
+    const a = save.shelf.at(-1);
+    if (!a) return say("Add an album first.");
+    a.badge = true; store(); tab = "S"; go("list");
+  });
+  btn("Clear test data", p, () => { localStorage.removeItem(KEY); location.reload(); });
+  btn("Exit test mode", p, () => { sessionStorage.removeItem("test"); location = REDIRECT; });
 }
 
 // ---------- tape deck ----------
@@ -446,7 +561,7 @@ async function play(a, isWeekly){
     });
     live = false;
     cur = save.now = {id:a.id, uri:full.uri, title:a.title, artist:a.artist, img:a.img,
-      genre:a.genre, weekly:isWeekly, notes:a.notes || "", tracks, ms, flipAt,
+      year:a.year, genre:a.genre, weekly:isWeekly, notes:a.notes || "", tracks, ms, flipAt,
       blind:isWeekly && save.mystery && seen.length === 1 && seen[0] === a.id,
       listened:0, excluded:0, free:true, flipped:false, done:false, idx:0, pos:0};
     store();
@@ -510,6 +625,13 @@ async function forward(){
     winding = false; last = null; render();
   }, 10000);
 }
+function flip(i){
+  cur.flipped = true; cur.idx = i; cur.pos = 0;
+  const d = new Date();
+  d.setDate(d.getDate() + (7 - d.getDay()) % 7); d.setHours(23,59,59);
+  cur.deadline = Math.max(d.getTime(), Date.now() + 48 * 3600000);
+  clearTimeout(timer); winding = false; live = false; player?.pause(); store(); go("flip");
+}
 function flipScreen(){
   const v = $("view");
   if (!cur) return go("list");
@@ -543,9 +665,9 @@ function endScreen(){
 function complete(){
   const c = cur;
   c.done = true; save.done++;
-  const old = save.shelf.find(a => a.id === c.id);
+  const old = save.shelf.find(a => keyOf(a) === keyOf(c));
   save.shelf = save.shelf.filter(a => a !== old);
-  save.shelf.push({...old, id:c.id, title:c.title, artist:c.artist, img:c.img,
+  save.shelf.push({...old, id:c.id, title:c.title, artist:c.artist, img:c.img, year:c.year,
     genre:c.genre, date:today(), badge:c.blind || old?.badge});
   if (c.weekly && !save.weeks.includes(monday())) save.weeks.push(monday());
   save.now = null; store(); go("end");
@@ -569,16 +691,10 @@ function tick(s){
   }
   last = s.paused ? null : {i, pos:s.position, time:now};
   if (!(s.paused && s.position === 0)) { c.idx = i; c.pos = s.position; }
-  if (c.done) { update(); return; }
+  if (c.done) return update();
   store();
   if (c.listened >= (c.ms - c.excluded) * .8) return complete();
-  if (!c.flipped && i >= c.flipAt) {
-    c.flipped = true; c.idx = i; c.pos = 0;
-    const d = new Date();
-    d.setDate(d.getDate() + (7 - d.getDay()) % 7); d.setHours(23,59,59);
-    c.deadline = Math.max(d.getTime(), Date.now() + 48 * 3600000);
-    live = false; player.pause(); store(); return go("flip");
-  }
+  if (!c.flipped && i >= c.flipAt) return flip(i);
   update(); bar();
 }
 setInterval(async () => { if (player && live) tick(await player.getCurrentState()); }, 1000);
@@ -587,7 +703,7 @@ $("login").onclick = login;
 
 (async () => {
   stats(); expire();
-  const code = new URLSearchParams(location.search).get("code");
+  const code = query.get("code");
   if (code) {
     await getToken({grant_type:"authorization_code", code,
       redirect_uri:REDIRECT, code_verifier:localStorage.verifier});
