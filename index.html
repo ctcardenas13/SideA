@@ -3,37 +3,87 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Side A</title>
 <style>
- body{font-family:monospace;background:#1b1714;color:#f3e9d2;max-width:600px;margin:auto;padding:16px}
- button{font:inherit;padding:10px 14px;margin:4px;cursor:pointer}
- #list button{display:block;width:100%;text-align:left}
- img{width:64px;vertical-align:middle;margin-right:10px}
+ body{font-family:monospace;background:#1b1714;color:#f3e9d2;max-width:700px;margin:auto;padding:16px 16px 110px}
+ button,input{font:inherit;padding:10px;margin:3px;border-radius:6px;border:1px solid #666;background:#f3e9d2;color:#1b1714}
+ button.on{background:#e8803a}
+ .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+ .card{width:100%;text-align:left;margin:0}
+ .tape{min-height:150px;background:#3a302a;color:#f3e9d2;border:3px solid #e8803a}
+ img{width:100%;border-radius:4px}
+ a{color:#e8803a}
+ #bar{position:fixed;left:0;right:0;bottom:0;width:100%;margin:0;background:#e8803a}
+ .spool{display:inline-block;font-size:56px;margin:0 24px}
+ .spin{animation:spin 2s linear infinite}
+ @keyframes spin{to{transform:rotate(360deg)}}
+ #logo{width:90px;border-radius:0}
 </style>
 <h1>📼 Side A</h1>
+<img id="logo" src="spotify-logo.png" alt="Spotify">
 <p id="stats"></p>
-<button id="login">Connect Spotify</button>
-<button id="reroll" hidden>Reroll albums</button>
-<div id="list"></div>
-<div id="deck" hidden>
-  <h2 id="album"></h2><p id="track"></p>
-  <button id="pause">Play / Pause</button>
-  <button id="skip">Fast-forward ⏩</button>
-  <button id="eject">Eject</button>
-</div>
+<button id="login" hidden>Connect Spotify</button>
+<div id="nav" hidden></div>
+<p id="msg"></p>
+<div id="view"></div>
+<button id="bar" hidden></button>
+
 <script>
 const CLIENT_ID = "4f3b5e550aac4d08b8b84879eca5fc09";
 const REDIRECT = location.origin + location.pathname;
 const SCOPES = "streaming user-read-email user-read-private user-modify-playback-state user-library-read user-top-read";
-const $ = id => document.getElementById(id);
-const save = JSON.parse(localStorage.sideA || '{"done":0}');
-let player, device, current, listened, last, winding = false, timer;
+const TOP4_AT = 5, SET = "2027-01-04";
 
+// CURATORS: check hints. Fill in pitch, by, critic, link, tracks, notes
+const blank = {pitch:"", by:"", critic:"", link:"", tracks:"", notes:""};
+const WEEKLY = [
+ {title:"Debí Tirar Más Fotos", artist:"Bad Bunny", year:2025, genre:"Latin", score:95, hint:"Rooted in the artist's home island"},
+ {title:"Dawn FM", artist:"The Weeknd", year:2022, genre:"R&B / Pop", score:88, hint:"Framed like a radio station"},
+ {title:"I See You", artist:"The xx", year:2017, genre:"Indie pop", score:85, hint:"A band's third album"},
+ {title:"Low", artist:"David Bowie", year:1977, genre:"Art rock", hint:"Opens a famous trilogy"},
+ {title:"The Doors", artist:"The Doors", year:1967, genre:"Rock", hint:"Debut album"},
+ {title:"Let's Stay Together", artist:"Al Green", year:1972, genre:"Soul", hint:"Title track hit #1"},
+ {title:"Homework", artist:"Daft Punk", year:1997, genre:"Electronic", hint:"Debut album"},
+ {title:"Culture", artist:"Migos", year:2017, genre:"Hip-hop", hint:"A group's second studio album"}
+].map(a => ({...blank, ...a}));
+
+const $ = id => document.getElementById(id);
+const read = (k, d) => JSON.parse(localStorage.getItem(k) || JSON.stringify(d));
+const write = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+const save = {done:0, weeks:[], shelf:[], top4:[], hidden:[], crates:{}, unwrapped:{},
+  mystery:true, rerollDay:"", now:null, ...read("sideA", {})};
+const store = () => write("sideA", save);
+let lib = read("sideALib2", null), player, device, cur = save.now;
+let live = false, winding = false, paused = true, last, timer;
+let tab = "W", screen = "list", eras = [], genres = [], held = [], turn = 0;
+
+$("logo").onerror = () => $("logo").replaceWith("Content from Spotify");
+function el(tag, text, parent){
+  const e = document.createElement(tag);
+  if (text) e.textContent = text;
+  if (parent) parent.append(e);
+  return e;
+}
+function btn(text, parent, fn, on){
+  const b = el("button", text, parent);
+  b.onclick = fn; if (on) b.className = "on";
+  return b;
+}
+const say = t => $("msg").textContent = t;
+const shuffle = a => [...a].sort(() => Math.random() - .5);
+const today = () => new Date().toLocaleDateString("en-CA");
+
+// ---------- streak ----------
+function monday(back = 0){
+  const d = new Date();
+  d.setDate(d.getDate() - (d.getDay() + 6) % 7 - back * 7);
+  return d.toLocaleDateString("en-CA");
+}
 function stats(){
-  const n = save.done;
-  $("stats").textContent = `Albums finished: ${n}. ` +
-    (n < 1 ? "Finish 1 to unlock reroll." : n < 3 ? "Finish 3 to unlock cover art." : "All unlocked!");
-  $("reroll").hidden = n < 1 || !localStorage.token || !!current;
+  let i = save.weeks.includes(monday()) ? 0 : 1, n = 0;
+  while (save.weeks.includes(monday(i++))) n++;
+  $("stats").textContent = `🔥 ${n}-week streak · ${save.shelf.length} albums on your shelf`;
 }
 
+// ---------- Spotify ----------
 async function login(){
   const v = crypto.randomUUID() + crypto.randomUUID();
   localStorage.verifier = v;
@@ -41,140 +91,518 @@ async function login(){
   const challenge = btoa(String.fromCharCode(...new Uint8Array(hash)))
     .replace(/\+/g,"-").replace(/\//g,"_").replace(/=/g,"");
   location = "https://accounts.spotify.com/authorize?" + new URLSearchParams({
-    client_id: CLIENT_ID, response_type: "code", redirect_uri: REDIRECT,
-    scope: SCOPES, code_challenge_method: "S256", code_challenge: challenge });
+    client_id:CLIENT_ID, response_type:"code", redirect_uri:REDIRECT,
+    scope:SCOPES, code_challenge_method:"S256", code_challenge:challenge});
 }
-
 async function getToken(params){
   const r = await fetch("https://accounts.spotify.com/api/token", {
-    method: "POST", body: new URLSearchParams({client_id: CLIENT_ID, ...params}) });
+    method:"POST", body:new URLSearchParams({client_id:CLIENT_ID, ...params})});
   const d = await r.json();
-  if (!r.ok) { localStorage.removeItem("token"); $("login").hidden = false; throw Error(d.error); }
+  if (!r.ok) {
+    localStorage.removeItem("token"); $("login").hidden = false;
+    throw Error("Please connect Spotify again.");
+  }
   localStorage.token = d.access_token;
   if (d.refresh_token) localStorage.refresh = d.refresh_token;
   localStorage.expires = Date.now() + (d.expires_in - 60) * 1000;
 }
-
 async function token(){
   if (Date.now() > +localStorage.expires)
-    await getToken({grant_type: "refresh_token", refresh_token: localStorage.refresh});
+    await getToken({grant_type:"refresh_token", refresh_token:localStorage.refresh});
   return localStorage.token;
 }
-
-async function api(path, method="GET", body){
+async function api(path, method = "GET", body){
   const r = await fetch("https://api.spotify.com/v1" + path, {
-    method, body: body && JSON.stringify(body),
-    headers: {Authorization: "Bearer " + await token()} });
-  if (!r.ok) throw Error(`Spotify error ${r.status}`);
-  const text = await r.text();
-  try { return JSON.parse(text); } catch { return null; }
-}
-
-async function randomPage(path){
-  const {total} = await api(path + "?limit=1");
-  const offset = Math.floor(Math.random() * Math.max(1, total - 49));
-  return (await api(`${path}?limit=50&offset=${offset}`)).items;
-}
-
-async function pick(){
-  $("list").textContent = "Digging through your crates...";
-  const [saved, liked, top] = await Promise.all([
-    randomPage("/me/albums"), randomPage("/me/tracks"),
-    api("/me/top/tracks?limit=50")]);
-  const all = [...saved.map(x => x.album),
-    ...liked.map(x => x.track.album), ...top.items.map(x => x.album)];
-  const unique = [...new Map(all.filter(a => a.total_tracks >= 5).map(a => [a.id, a])).values()];
-  const eight = unique.sort(() => Math.random() - .5).slice(0, 8);
-  $("list").textContent = eight.length ? "" : "No albums found. Save a few in Spotify.";
-  for (const a of eight) {
-    const b = document.createElement("button");
-    if (save.done >= 3) {
-      const img = document.createElement("img");
-      img.src = a.images[0]?.url; b.append(img);
-    }
-    b.append(`${a.name} by ${a.artists[0].name}`);
-    b.onclick = () => play(a);
-    $("list").append(b);
+    method, body:body && JSON.stringify(body),
+    headers:{Authorization:"Bearer " + await token()}});
+  if (r.status === 429) {
+    const wait = +r.headers.get("Retry-After") || 5;
+    if (wait > 60) throw Error("Spotify rate limit. Try again later.");
+    await new Promise(ok => setTimeout(ok, wait * 1000));
+    return api(path, method, body);
   }
+  if (!r.ok) throw Error(`Spotify error ${r.status}`);
+  const t = await r.text();
+  try { return JSON.parse(t); } catch { return null; }
 }
 
-async function play(a){
-  if (!device) return alert("Player still loading, try again in a sec.");
-  player.activateElement();
-  const full = await api("/albums/" + a.id);
-  current = {uri: full.uri, ms: full.tracks.items.reduce((s,t) => s + t.duration_ms, 0)};
-  listened = 0; last = null;
-  await api("/me/player/play?device_id=" + device, "PUT", {context_uri: full.uri});
+// ---------- library ----------
+const isSoundtrack = a => /soundtrack|motion picture/i.test(a.name);
+const isCompilation = a => !isSoundtrack(a) && (a.album_type === "compilation" ||
+  /greatest hits|best of|the very best|essential|anthology|the collection|the singles|number ones/i.test(a.name));
+function bucket(list){
+  const g = list.join(" ");
+  const rules = [["Latin",/latin|reggaeton|salsa|bachata|corrido/],["Hip-hop",/hip hop|rap|trap|drill/],
+    ["R&B / Soul",/r&b|soul|funk/],["Country / Folk",/country|folk|americana/],
+    ["Pop-punk / Emo",/pop punk|emo/],["Indie / Alt",/indie|alternative/],
+    ["Rock",/rock|metal|punk|grunge/],["Pop",/pop/],
+    ["Electronic",/house|techno|electro|edm|dubstep|dance/],["Jazz",/jazz/]];
+  return rules.find(r => r[1].test(g))?.[0] || "Other";
+}
+async function allItems(path, label){
+  let out = [], offset = 0, d;
+  do {
+    d = await api(`${path}?limit=50&offset=${offset}`);
+    out.push(...d.items); offset += 50;
+    say(`Scanning ${label}: ${out.length} of ${d.total}`);
+  } while (offset < d.total);
+  return out;
+}
+async function scan(){
+  const found = {};
+  const add = (a, date, saved) => {
+    if (isCompilation(a)) return;
+    const x = found[a.id] ||= {id:a.id, title:a.name, artist:a.artists[0].name,
+      aid:a.artists[0].id, year:+a.release_date.slice(0,4), img:a.images[0]?.url,
+      total:a.total_tracks, added:date, liked:0, saved:false,
+      genre:isSoundtrack(a) ? "Soundtrack" : ""};
+    if (date < x.added) x.added = date;
+    saved ? x.saved = true : x.liked++;
+  };
+  (await allItems("/me/albums", "saved albums")).forEach(i => add(i.album, i.added_at, true));
+  (await allItems("/me/tracks", "liked songs")).forEach(i => add(i.track.album, i.added_at, false));
+  const list = Object.values(found).filter(a => a.total >= 5 && (a.saved || a.liked >= 3));
+  const ids = [...new Set(list.map(a => a.aid))], map = {};
+  try {
+    for (let i = 0; i < ids.length; i += 50) {
+      say("Sorting genres...");
+      const d = await api("/artists?ids=" + ids.slice(i, i + 50).join(","));
+      d.artists.forEach(x => x && (map[x.id] = bucket(x.genres || [])));
+    }
+  } catch (e) { console.warn("Genres unavailable", e); }
+  list.forEach(a => a.genre ||= map[a.aid] || "Other");
+  lib = list; save.crates = {}; held = [];
+  write("sideALib2", lib); store(); say("");
+}
+
+// ---------- picking ----------
+function era(y){
+  if (y <= 1989) return "Classic";
+  if (y <= 2010) return "Old school";
+  return y >= new Date().getFullYear() - 4 ? "Fresh" : "Modern";
+}
+function ranked(list){
+  const c = {};
+  list.forEach(a => c[a.genre] = (c[a.genre] || 0) + 1);
+  return Object.entries(c).sort((a,b) => b[1] - a[1]);
+}
+function choose(keep, avoid){
+  const skip = [...save.hidden, ...avoid, ...keep.map(a => a.id)];
+  const pool = lib.filter(a => !skip.includes(a.id) &&
+    (!eras.length || eras.includes(era(a.year))) && (!genres.length || genres.includes(a.genre)));
+  const out = [...keep];
+  const take = (list, n) => shuffle(list.filter(a => !out.includes(a)))
+    .slice(0, Math.max(0, Math.min(n, 8 - out.length))).forEach(a => out.push(a));
+  const old = [...pool].sort((a,b) => a.added.localeCompare(b.added));
+  take(old.slice(0, Math.ceil(old.length / 3)), 2);
+  const top = ranked(pool).slice(0,3).map(x => x[0]);
+  const quota = top.length >= 3 ? [3,2,2] : top.length === 2 ? [4,4] : [8];
+  top.forEach((g,i) => take(pool.filter(a => a.genre === g),
+    quota[i] - out.filter(a => a.genre === g).length));
+  take(pool, 8);
+  return out;
+}
+async function fill(have, avoid){
+  const y = new Date().getFullYear();
+  const years = {"Classic":[1950,1989], "Old school":[1990,2010],
+    "Modern":[2011,y-5], "Fresh":[y-4,y]};
+  const terms = {"Latin":"latin", "Hip-hop":"hip hop", "R&B / Soul":"soul",
+    "Country / Folk":"country", "Pop-punk / Emo":"emo", "Indie / Alt":"indie",
+    "Rock":"rock", "Pop":"pop", "Electronic":"electronic", "Jazz":"jazz", "Soundtrack":"soundtrack"};
+  const wanted = eras.length ? eras : Object.keys(years);
+  let tops = genres.length ? genres : ranked(lib).map(x => x[0]).filter(g => terms[g]).slice(0,3);
+  if (!tops.length) tops = Object.keys(terms);
+  const out = [...have];
+  const owned = new Set(lib.map(a => (a.artist + a.title).toLowerCase()));
+  const add = (al, genre) => {
+    const artist = al.artists[0].name, year = +al.release_date.slice(0,4);
+    if (out.length >= 8 || al.album_type === "single" || isCompilation(al) || al.total_tracks < 5 ||
+        !wanted.includes(era(year)) || avoid.includes(al.id) || save.hidden.includes(al.id) ||
+        out.some(a => a.artist === artist) || owned.has((artist + al.name).toLowerCase())) return false;
+    out.push({id:al.id, title:al.name, artist, year, genre, img:al.images[0]?.url, similar:true});
+    return true;
+  };
+  for (const a of shuffle(lib.filter(a => tops.includes(a.genre) && a.genre !== "Soundtrack")).slice(0,10)) {
+    if (out.length >= have.length + Math.ceil((8 - have.length) / 2)) break;
+    try {
+      const d = await api(`/artists/${a.aid}/albums?include_groups=album&limit=10`);
+      shuffle(d.items).some(al => add(al, a.genre));
+    } catch (e) { console.warn(e); }
+  }
+  const combos = shuffle(tops.flatMap(g => wanted.map(e => [g,e])));
+  for (let i = 0; i < 24 && out.length < 8; i++) {
+    const [g,e] = combos[i % combos.length];
+    const q = terms[g] === "soundtrack" ? "soundtrack" : `genre:"${terms[g]}"`;
+    const offset = i < 12 ? Math.floor(Math.random() * 40) : 0;
+    try {
+      const d = await api(`/search?type=track&limit=10&offset=${offset}&q=` +
+        encodeURIComponent(`${q} year:${years[e][0]}-${years[e][1]}`));
+      let n = 0;
+      shuffle(d.tracks.items).forEach(t => { if (n < 2 && add(t.album, g)) n++; });
+    } catch (err) { console.warn(err); }
+  }
+  return out;
+}
+
+// ---------- screens ----------
+function render(){
+  turn++;
+  $("view").textContent = ""; $("nav").textContent = "";
+  [["W","Weekly 8"],["C","My Crates"],["S","Shelf"]].forEach(([k,n]) =>
+    btn(n, $("nav"), () => { tab = k; screen = "list"; say(""); render(); }, tab === k));
+  stats(); bar();
+  const job = screen === "deck" ? deck : screen === "flip" ? flipScreen :
+    screen === "end" ? endScreen : {W:weekly, C:crates, S:shelf}[tab];
+  Promise.resolve(job()).catch(e => say(e.message));
+}
+function go(s){ screen = s; render(); scrollTo(0,0); }
+function bar(){
+  $("bar").hidden = !cur || screen !== "list";
+  if (cur) $("bar").textContent = `${live && !paused ? "▶" : "⏸"} ${cur.title} · ${percent()}%`;
+}
+function card(a, parent, open){
+  const b = btn("", parent, open); b.className = "card";
+  if (a.img) el("img", "", b).src = a.img;
+  el("div", a.title, b).style.fontWeight = "bold";
+  el("div", `${a.artist} · ${a.genre}${a.score >= 80 ? " · " + a.score : ""}`, b);
+  if (a.similar) el("div", "✨ Similar pick", b);
+}
+function spotifyLink(id, parent){
+  Object.assign(el("a", "Open in Spotify", parent),
+    {href:"https://open.spotify.com/album/" + id, target:"_blank"});
+}
+function detail(a, isWeekly){
+  turn++; say("");
+  const v = $("view"); v.textContent = "";
+  btn("← Back", v, render);
+  if (a.img) el("img", "", v).src = a.img;
+  el("h2", a.title, v);
+  el("p", `${a.artist} · ${a.year} · ${a.genre}`, v);
+  if (isWeekly) {
+    el("p", `🎂 ${2027 - a.year} years`, v);
+    if (a.score >= 80) el("p", `Metacritic ${a.score}`, v);
+    if (a.pitch) el("p", `"${a.pitch}" Picked by ${a.by}`, v);
+    if (a.critic) el("p", "Critics: " + a.critic, v);
+    if (a.tracks) el("p", "Start listening for: " + a.tracks, v);
+    if (a.link) Object.assign(el("a", "Read review", v), {href:a.link, target:"_blank"});
+  }
+  el("p", "", v);
+  btn("Press Play ▶", v, () => play(a, isWeekly));
+  if (!isWeekly) btn("Not an album: hide it", v, () => {
+    save.hidden.push(a.id); save.crates = {}; store(); render();
+  });
+  el("p", "", v); spotifyLink(a.id, v);
+  scrollTo(0,0);
+}
+async function weekly(){
+  const mine = turn, v = $("view");
+  const cache = read("sideAWeekly", {});
+  const clean = s => s.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();
+  for (const a of WEEKLY) {
+    const key = a.artist + "|" + a.title;
+    if (!cache[key]) {
+      say("Loading the Weekly 8...");
+      const d = await api("/search?type=album&limit=10&q=" + encodeURIComponent(`${a.title} ${a.artist}`));
+      const list = d.albums.items.filter(x => clean(x.artists[0].name) === clean(a.artist));
+      const hit = list.find(x => clean(x.name) === clean(a.title)) ||
+        list.find(x => clean(x.name).startsWith(clean(a.title)));
+      if (hit) { cache[key] = {id:hit.id, img:hit.images[0]?.url}; write("sideAWeekly", cache); }
+    }
+    Object.assign(a, cache[key]);
+  }
+  if (mine !== turn) return;
+  say("");
+  el("h2", "The Weekly 8 · Jan 4", v);
+  btn(save.mystery ? "Mystery mode: on" : "Mystery mode: off", v,
+    () => { save.mystery = !save.mystery; store(); render(); }, save.mystery);
+  const seen = save.unwrapped[SET] ||= [];
+  const g = el("div", "", v); g.className = "grid";
+  WEEKLY.filter(a => a.id).forEach(a => {
+    if (!save.mystery || seen.includes(a.id)) return card(a, g, () => detail(a, true));
+    const b = btn("", g, () => { seen.push(a.id); store(); detail(a, true); });
+    b.className = "card tape";
+    el("div", "📼", b);
+    el("div", `${a.genre} · ${era(a.year)}`, b);
+    el("div", "🎂 Anniversary", b);
+    el("div", a.hint, b);
+  });
+}
+async function crates(){
+  if (!lib) await scan();
+  if (tab !== "C" || screen !== "list") return;
+  const mine = ++turn, v = $("view");
+  v.textContent = "";
+  const row = (names, chosen, count) => {
+    const r = el("div", "", v);
+    names.forEach(n => btn(`${n} (${count(n)})`, r, () => {
+      chosen.includes(n) ? chosen.splice(chosen.indexOf(n),1) : chosen.push(n);
+      held = []; render();
+    }, chosen.includes(n)));
+  };
+  el("p", "Era (pick any, or none for all)", v);
+  row(["Classic","Old school","Modern","Fresh"], eras, n => lib.filter(a => era(a.year) === n).length);
+  el("p", "Genre", v);
+  const g = ranked(lib).filter(x => x[0] !== "Other").slice(0,6);
+  row(g.map(x => x[0]), genres, n => g.find(x => x[0] === n)[1]);
+  const key = [...eras].sort() + "/" + [...genres].sort();
+  const build = async (keep, avoid) => {
+    say("Filling your crate...");
+    const items = await fill(choose(keep, avoid), avoid);
+    say(""); return items;
+  };
+  let items = save.crates[key];
+  if (!items) {
+    items = await build([], []);
+    save.crates[key] = items; store();
+    if (mine !== turn) return;
+  }
+  const used = save.rerollDay === today();
+  el("p", used ? "Redraw used for today." : "Hold up to 7, then redraw the rest (once a day).", v);
+  const redraw = btn("Redraw", v, async () => {
+    redraw.disabled = true;
+    const keep = items.filter(a => held.includes(a.id));
+    const avoid = items.filter(a => !held.includes(a.id)).map(a => a.id);
+    save.crates[key] = await build(keep, avoid);
+    save.rerollDay = today(); held = []; store(); render();
+  });
+  redraw.disabled = used;
+  btn("Refresh library", v, async () => { await scan(); render(); });
+  const grid = el("div", "", v); grid.className = "grid";
+  items.forEach(a => {
+    const box = el("div", "", grid);
+    card(a, box, () => detail(a, false));
+    if (used) return;
+    const h = btn(held.includes(a.id) ? "Held" : "Hold", box, () => {
+      if (held.includes(a.id)) held = held.filter(x => x !== a.id);
+      else if (held.length < 7) held.push(a.id);
+      const on = held.includes(a.id);
+      h.textContent = on ? "Held" : "Hold"; h.className = on ? "on" : "";
+    }, held.includes(a.id));
+  });
+}
+function shelf(){
+  const v = $("view"), n = save.shelf.length;
+  el("h2", "Listening shelf", v);
+  if (n < TOP4_AT) el("p", `${n} of ${TOP4_AT} albums to unlock your Top 4`, v);
+  else {
+    el("h3", "Top 4 on Side A", v);
+    const g = el("div", "", v); g.className = "grid";
+    save.shelf.filter(a => save.top4.includes(a.id)).forEach(a => card(a, g, () => {}));
+  }
+  [...save.shelf].reverse().forEach(a => {
+    const d = el("div", "", v);
+    if (a.img) el("img", "", d).src = a.img;
+    el("h3", `${a.title} · ${a.artist}`, d);
+    el("p", `${a.date} ${"★".repeat(a.rating || 0)}${a.badge ? " · 🕶️ Blind faith" : ""}`, d);
+    if (a.note) el("p", a.note, d);
+    spotifyLink(a.id, d);
+    if (n >= TOP4_AT) btn("⭐ Top 4", d, () => {
+      if (save.top4.includes(a.id)) save.top4 = save.top4.filter(x => x !== a.id);
+      else if (save.top4.length < 4) save.top4.push(a.id);
+      store(); render();
+    }, save.top4.includes(a.id));
+  });
+  el("p", "Backup", v);
+  btn("Save a backup", v, () => {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(save)], {type:"application/json"}));
+    Object.assign(el("a"), {href:url, download:"sidea-backup.json"}).click();
+  });
+  el("p", "Restore from a backup:", v);
+  const f = el("input", "", v); f.type = "file";
+  f.onchange = async () => {
+    try {
+      const data = JSON.parse(await f.files[0].text());
+      if (!Array.isArray(data.shelf)) throw Error();
+      write("sideA", data); location.reload();
+    } catch { say("That isn't a Side A backup."); }
+  };
+}
+
+// ---------- tape deck ----------
+const percent = () => Math.min(100, Math.floor(cur.listened / Math.max(1, cur.ms - cur.excluded) * 100));
+async function startAt(i, pos){
+  await api("/me/player/play?device_id=" + device, "PUT",
+    {context_uri:cur.uri, offset:{position:i}, position_ms:Math.floor(pos)});
   await api("/me/player/shuffle?state=false&device_id=" + device, "PUT");
   await api("/me/player/repeat?state=off&device_id=" + device, "PUT");
-  $("album").textContent = full.name;
-  $("list").hidden = true; $("deck").hidden = false;
-  stats();
+  live = true; paused = false; last = null;
 }
-
-function eject(){
-  clearTimeout(timer); winding = false; current = null;
-  player.pause();
-  $("skip").disabled = $("pause").disabled = false;
-  $("deck").hidden = true; $("list").hidden = false;
-  stats();
+async function play(a, isWeekly){
+  expire();
+  if (cur && !cur.done && cur.id === a.id) return go("deck");
+  if (!device) return say("Player still loading. Try again in a moment.");
+  if (cur && !cur.done && !confirm("Eject your current album? Its progress will be lost.")) return;
+  player.activateElement();
+  clearTimeout(timer); winding = false;
+  try {
+    const full = await api("/albums/" + a.id);
+    const tracks = full.tracks.items.map(t => ({uri:t.uri, name:t.name, ms:t.duration_ms}));
+    const seen = save.unwrapped[SET] || [];
+    const ms = tracks.reduce((s,t) => s + t.ms, 0);
+    let flipAt = 1, sum = 0, best = Infinity;
+    tracks.slice(0,-1).forEach((t,i) => {
+      sum += t.ms;
+      if (Math.abs(sum - ms/2) < best) { best = Math.abs(sum - ms/2); flipAt = i + 1; }
+    });
+    live = false;
+    cur = save.now = {id:a.id, uri:full.uri, title:a.title, artist:a.artist, img:a.img,
+      genre:a.genre, weekly:isWeekly, notes:a.notes || "", tracks, ms, flipAt,
+      blind:isWeekly && save.mystery && seen.length === 1 && seen[0] === a.id,
+      listened:0, excluded:0, free:true, flipped:false, done:false, idx:0, pos:0};
+    store();
+    await startAt(0, 0);
+    say(""); go("deck");
+  } catch (e) { say(e.message); }
 }
-
-setInterval(async () => {
-  if (!current) return;
-  const s = await player.getCurrentState();
-  if (!current || !s || s.context.uri !== current.uri) return;
-  const t = s.track_window.current_track, now = Date.now();
-  if (!winding) $("track").textContent =
-    `${t.name} (${Math.floor(listened / current.ms * 100)}% of album heard)`;
-  if (last && !s.paused) {
-    const gained = t.id === last.id ? s.position - last.pos : s.position;
-    if (gained > 0 && gained <= now - last.time + 1500) listened += gained;
+async function resume(){
+  expire();
+  if (!cur) return go("list");
+  if (!device) return say("Player still loading. Try again in a moment.");
+  player.activateElement();
+  try { await startAt(cur.idx, cur.pos); go("deck"); }
+  catch (e) { say(e.message); }
+}
+function expire(){
+  if (cur && cur.flipped && !cur.done && Date.now() > cur.deadline) {
+    cur = save.now = null; live = false; store();
+    say("Your Side B window closed. Start the album again any time.");
   }
-  last = {id: t.id, pos: s.position, time: now};
-  if (listened >= current.ms * .95) {
-    current = null; save.done++;
-    localStorage.sideA = JSON.stringify(save);
-    $("track").textContent = "🏆 Album complete! Eject to pick another.";
-    stats();
+}
+function deck(){
+  const v = $("view");
+  if (!cur) return go("list");
+  btn("← Browse albums", v, () => go("list"));
+  if (cur.img) el("img", "", v).src = cur.img;
+  el("h2", `${cur.title} by ${cur.artist}`, v);
+  spotifyLink(cur.id, v);
+  const s = el("div", "", v);
+  for (let i = 0; i < 2; i++) {
+    const p = el("span", "✇", s);
+    p.className = live && !paused && !winding ? "spool spin" : "spool";
   }
-}, 1000);
-
-$("skip").onclick = async () => {
+  el("p", "", v).id = "track";
+  update();
+  btn("Play / Pause", v, () => live ? player.togglePlay() : resume()).disabled = winding;
+  btn(cur.free ? "Fast-forward ⏩ (1 free)" : "Fast-forward ⏩", v, forward).disabled = winding || !live;
+  btn("Eject", v, () => {
+    if (!cur.done && !confirm("Eject? Progress on this album will be lost.")) return;
+    clearTimeout(timer); winding = false; live = false; player.pause();
+    cur = save.now = null; store(); go("list");
+  });
+}
+function update(){
+  const p = $("track");
+  if (p && cur) p.textContent = winding ? "⏩ Winding tape... 10 seconds" :
+    `Side ${cur.flipped ? "B" : "A"} · ${cur.tracks[cur.idx].name} · ${percent()}% heard (need 80%)`;
+}
+async function forward(){
+  const s = await player.getCurrentState(), c = cur;
+  if (!c || !s || winding || s.context.uri !== c.uri) return;
   winding = true;
-  $("skip").disabled = $("pause").disabled = true;
-  await player.pause();
-  $("track").textContent = "⏩ Winding tape... 10 seconds";
+  if (c.free) {
+    c.free = false;
+    c.excluded += Math.max(0, s.duration - s.position);
+    store();
+  }
+  await player.pause(); render();
   timer = setTimeout(async () => {
     await player.nextTrack(); await player.resume();
-    winding = false;
-    $("skip").disabled = $("pause").disabled = false;
+    winding = false; last = null; render();
   }, 10000);
-};
-$("pause").onclick = () => player.togglePlay();
-$("eject").onclick = eject;
+}
+function flipScreen(){
+  const v = $("view");
+  if (!cur) return go("list");
+  const day = new Date(cur.deadline).toLocaleDateString(undefined, {weekday:"long", month:"short", day:"numeric"});
+  el("h2", "Side A complete", v);
+  el("p", `Your progress is saved. Press Play to continue now, or come back by ${day} to finish the album.`, v);
+  if (cur.notes) el("p", "Liner notes: " + cur.notes, v);
+  btn("Play Side B ▶", v, resume);
+  btn("Later", v, () => go("list"));
+}
+function endScreen(){
+  const v = $("view");
+  const entry = cur && save.shelf.find(a => a.id === cur.id);
+  if (!entry) return go("list");
+  el("h2", "🏆 Album complete", v);
+  el("p", `You've completed ${save.shelf.length} album(s). What's your rating?`, v);
+  if (entry.badge) el("p", "🕶️ Secret badge: Blind faith", v);
+  if (cur.notes) el("p", "Liner notes: " + cur.notes, v);
+  let rating = entry.rating;
+  const stars = [1,2,3,4,5].map(n => btn("★ " + n, v, () => {
+    rating = n;
+    stars.forEach((b,i) => b.className = i === n - 1 ? "on" : "");
+  }, rating === n));
+  const note = el("input", "", v);
+  note.placeholder = "One line about it (optional)"; note.value = entry.note || "";
+  btn("Save to shelf", v, () => {
+    entry.rating = rating; entry.note = note.value; store();
+    tab = "S"; go("list");
+  });
+}
+function complete(){
+  const c = cur;
+  c.done = true; save.done++;
+  const old = save.shelf.find(a => a.id === c.id);
+  save.shelf = save.shelf.filter(a => a !== old);
+  save.shelf.push({...old, id:c.id, title:c.title, artist:c.artist, img:c.img,
+    genre:c.genre, date:today(), badge:c.blind || old?.badge});
+  if (c.weekly && !save.weeks.includes(monday())) save.weeks.push(monday());
+  save.now = null; store(); go("end");
+}
+function tick(s){
+  const c = cur;
+  if (!c || !live || !s || s.context?.uri !== c.uri) return;
+  if (paused !== s.paused) {
+    paused = s.paused;
+    if (screen === "deck") render();
+  }
+  if (winding) return;
+  const t = s.track_window.current_track, now = Date.now();
+  let i = c.tracks.findIndex(x => x.uri === t.uri || x.uri === t.linked_from?.uri);
+  if (i < 0) i = c.tracks.findIndex(x => x.name === t.name);
+  if (i < 0) return;
+  if (last) {
+    let gained = i === last.i ? s.position - last.pos : s.position;
+    if (i === last.i + 1) gained += c.tracks[last.i].ms - last.pos;
+    if (gained > 0 && gained <= now - last.time + 2500) c.listened += gained;
+  }
+  last = s.paused ? null : {i, pos:s.position, time:now};
+  if (!(s.paused && s.position === 0)) { c.idx = i; c.pos = s.position; }
+  if (c.done) { update(); return; }
+  store();
+  if (c.listened >= (c.ms - c.excluded) * .8) return complete();
+  if (!c.flipped && i >= c.flipAt) {
+    c.flipped = true; c.idx = i; c.pos = 0;
+    const d = new Date();
+    d.setDate(d.getDate() + (7 - d.getDay()) % 7); d.setHours(23,59,59);
+    c.deadline = Math.max(d.getTime(), Date.now() + 48 * 3600000);
+    live = false; player.pause(); store(); return go("flip");
+  }
+  update(); bar();
+}
+setInterval(async () => { if (player && live) tick(await player.getCurrentState()); }, 1000);
+$("bar").onclick = () => go(cur.flipped && !live ? "flip" : "deck");
 $("login").onclick = login;
-$("reroll").onclick = pick;
 
 (async () => {
+  stats(); expire();
   const code = new URLSearchParams(location.search).get("code");
   if (code) {
-    await getToken({grant_type: "authorization_code", code,
-      redirect_uri: REDIRECT, code_verifier: localStorage.verifier});
+    await getToken({grant_type:"authorization_code", code,
+      redirect_uri:REDIRECT, code_verifier:localStorage.verifier});
     history.replaceState({}, "", REDIRECT);
   }
-  stats();
-  if (!localStorage.token) return;
-  $("login").hidden = true;
+  if (!localStorage.token) { $("login").hidden = false; return; }
+  await token();
+  $("nav").hidden = false;
   window.onSpotifyWebPlaybackSDKReady = () => {
-    player = new Spotify.Player({name: "Side A",
-      getOAuthToken: async cb => cb(await token())});
+    player = new Spotify.Player({name:"Side A", getOAuthToken:async cb => cb(await token())});
     player.addListener("ready", e => device = e.device_id);
+    player.addListener("player_state_changed", tick);
     player.connect();
   };
-  const sdk = document.createElement("script");
-  sdk.src = "https://sdk.scdn.co/spotify-player.js";
-  document.body.append(sdk);
-  await pick();
-})().catch(e => $("list").textContent = e.message);
+  el("script", "", document.body).src = "https://sdk.scdn.co/spotify-player.js";
+  render();
+})().catch(e => say(e.message));
 </script>
