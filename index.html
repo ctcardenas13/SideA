@@ -212,17 +212,9 @@ async function scan(){
   });
   const list = Object.values(groups).filter(a => a.total >= 5 && (a.saved || a.liked >= 3));
   // swap deluxe copies for the standard edition
-  for (const a of list.filter(a => isExtra(a.title))) {
-    say("Finding original editions...");
-    try {
-      const m = (await searchAlbums(base(a.title), a.artist)).filter(x =>
-        base(x.name) === base(a.title) && x.total_tracks >= 5 && !isCompilation(x));
-      a.year = Math.min(a.year, ...m.map(x => +x.release_date.slice(0,4)));
-      const std = m.filter(x => !isExtra(x.name))
-        .sort((x,y) => x.release_date.localeCompare(y.release_date))[0];
-      if (std) Object.assign(a, {id:std.id, title:std.name, img:std.images[0]?.url});
-    } catch (e) { console.warn(e); }
-  }
+
+
+ 
   const map = await genreMap([...new Set(list.map(a => a.aid))]);
   list.forEach(a => a.genre = isSoundtrack(a.title) ? "Soundtrack" : map[a.aid] || "");
   lib = list; write("sideALib3", lib); say("");
@@ -298,10 +290,28 @@ async function fill(have, avoid, picked){
   }
   return out;
 }
+
+ async function originals(items){
+  for (const [n,a] of items.entries()) {
+    if (!isExtra(a.title)) continue;
+    say(`Finding original editions: ${n + 1} of ${items.length}`);
+    try {
+      const m = (await searchAlbums(base(a.title), a.artist)).filter(x =>
+        base(x.name) === base(a.title) && x.total_tracks >= 5 && !isCompilation(x));
+      a.year = Math.min(a.year, ...m.map(x => +x.release_date.slice(0,4)));
+      const std = m.filter(x => !isExtra(x.name))
+        .sort((x,y) => x.release_date.localeCompare(y.release_date))[0];
+      if (std) Object.assign(a, {id:std.id, title:std.name, img:std.images[0]?.url});
+    } catch (e) { console.warn(e); }
+  }
+  write("sideALib3", lib);
+}
+ 
 async function build(keep, avoid, picked){
   say("Digging...");
-  const items = await fill(choose(keep, avoid, picked), avoid, picked);
-  say(""); return items;
+  const items =   const mine = choose(keep, avoid, picked);
+  await originals(mine);
+  const items = await fill(mine, avoid, picked);
 }
 
 // ---------- screens ----------
